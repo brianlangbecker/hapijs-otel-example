@@ -1,0 +1,360 @@
+// IMPORTANT: Import tracing FIRST before any other modules
+import './tracing.js';
+
+import Hapi from '@hapi/hapi';
+import { trace, context, SpanStatusCode, SpanKind } from '@opentelemetry/api';
+import {
+  runWithSpan,
+  addSpanAttributes,
+  addSpanAttribute,
+  addSpanEvent,
+  recordSpanError,
+  getCurrentSpan,
+  getTracer,
+} from './span-context.js';
+
+const tracer = getTracer();
+
+/**
+ * Hapi lifecycle extension: onRequest
+ * Create a child span for this lifecycle stage
+ */
+async function onRequestExtension(request, h) {
+  const span = tracer.startSpan('hapi.lifecycle.onRequest', {
+    kind: SpanKind.INTERNAL,
+  }, context.active());
+
+  console.log(`🚀 Request started: ${request.method.toUpperCase()} ${request.path}`);
+
+  try {
+    span.setAttribute('request.id', request.info.id);
+    return h.continue;
+  } finally {
+    span.end();
+  }
+}
+
+/**
+ * Hapi lifecycle extension: onPreAuth
+ * Runs before authentication
+ */
+async function onPreAuthExtension(request, h) {
+  const span = tracer.startSpan('hapi.lifecycle.onPreAuth', {
+    kind: SpanKind.INTERNAL,
+  }, context.active());
+
+  try {
+    // Example: Add custom business logic attributes
+    const clientIp = request.info.remoteAddress;
+    span.setAttribute('client.ip', clientIp);
+
+    return h.continue;
+  } finally {
+    span.end();
+  }
+}
+
+/**
+ * Hapi lifecycle extension: onPostAuth
+ * Runs after authentication
+ */
+async function onPostAuthExtension(request, h) {
+  const span = tracer.startSpan('hapi.lifecycle.onPostAuth', {
+    kind: SpanKind.INTERNAL,
+  }, context.active());
+
+  try {
+    // Example: Add user information after authentication
+    if (request.auth?.credentials) {
+      span.setAttributes({
+        'user.id': request.auth.credentials.id,
+        'user.name': request.auth.credentials.name,
+        'user.authenticated': true,
+      });
+    }
+
+    return h.continue;
+  } finally {
+    span.end();
+  }
+}
+
+/**
+ * Hapi lifecycle extension: onPreHandler
+ * Runs before the route handler
+ */
+async function onPreHandlerExtension(request, h) {
+  const span = tracer.startSpan('hapi.lifecycle.onPreHandler', {
+    kind: SpanKind.INTERNAL,
+  }, context.active());
+
+  try {
+    // Example: Add query parameters as attributes
+    if (Object.keys(request.query).length > 0) {
+      const queryAttrs = {};
+      for (const [key, value] of Object.entries(request.query)) {
+        queryAttrs[`http.query.${key}`] = value;
+      }
+      span.setAttributes(queryAttrs);
+    }
+
+    return h.continue;
+  } finally {
+    span.end();
+  }
+}
+
+/**
+ * Hapi lifecycle extension: onPostHandler
+ * Runs after the route handler
+ */
+async function onPostHandlerExtension(request, h) {
+  const span = tracer.startSpan('hapi.lifecycle.onPostHandler', {
+    kind: SpanKind.INTERNAL,
+  }, context.active());
+
+  try {
+    // Add response attributes
+    if (h.response) {
+      span.setAttributes({
+        'http.response.status_code': h.response.statusCode || 200,
+        'http.response.content_type': h.response.headers?.['content-type'] || 'unknown',
+      });
+    }
+
+    return h.continue;
+  } finally {
+    span.end();
+  }
+}
+
+/**
+ * Hapi lifecycle extension: onPreResponse
+ * Last extension before sending response
+ */
+async function onPreResponseExtension(request, h) {
+  const span = tracer.startSpan('hapi.lifecycle.onPreResponse', {
+    kind: SpanKind.INTERNAL,
+  }, context.active());
+
+  try {
+    // Add final timing information
+    const duration = Date.now() - request.info.received;
+    span.setAttribute('http.request.duration_ms', duration);
+
+    console.log(`✅ Request completed: ${request.method.toUpperCase()} ${request.path} - ${duration}ms`);
+
+    return h.continue;
+  } finally {
+    span.end();
+  }
+}
+
+/**
+ * Helper function to simulate async work
+ */
+async function simulateAsyncWork(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Helper function to call external service (simulated)
+ * Demonstrates creating child spans
+ */
+async function callExternalService(serviceName) {
+  const span = tracer.startSpan(`call_external_service.${serviceName}`, {
+    kind: SpanKind.CLIENT,
+  }, context.active());
+
+  try {
+    span.setAttribute('service.name', serviceName);
+    span.setAttribute('external.call', true);
+
+    // Simulate API call
+    await simulateAsyncWork(50 + Math.random() * 100);
+
+    span.setStatus({ code: SpanStatusCode.OK });
+    return { success: true, data: `Data from ${serviceName}` };
+  } catch (error) {
+    span.recordException(error);
+    span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+    throw error;
+  } finally {
+    span.end();
+  }
+}
+
+const init = async () => {
+  const server = Hapi.server({
+    port: process.env.PORT || 3000,
+    host: process.env.HOST || 'localhost',
+  });
+
+  // Register lifecycle extensions in order
+  server.ext('onRequest', onRequestExtension);
+  server.ext('onPreAuth', onPreAuthExtension);
+  server.ext('onPostAuth', onPostAuthExtension);
+  server.ext('onPreHandler', onPreHandlerExtension);
+  server.ext('onPostHandler', onPostHandlerExtension);
+  server.ext('onPreResponse', onPreResponseExtension);
+
+  // Route 1: Simple route with attribute modification
+  server.route({
+    method: 'GET',
+    path: '/',
+    handler: async (request, h) => {
+      // Access span directly from AsyncLocalStorage
+      addSpanAttribute('handler', 'home');
+      addSpanEvent('Handling home route');
+
+      return {
+        message: 'Hello from Hapi + OpenTelemetry!',
+        timestamp: new Date().toISOString(),
+      };
+    },
+  });
+
+  // Route 2: Route with query parameters and custom attributes
+  server.route({
+    method: 'GET',
+    path: '/user/{id}',
+    handler: async (request, h) => {
+      const userId = request.params.id;
+
+      // Add custom attributes anywhere in the handler
+      addSpanAttributes({
+        'handler': 'user',
+        'user.id': userId,
+        'operation': 'fetch_user',
+      });
+
+      addSpanEvent('Fetching user data', { userId });
+
+      // Simulate database call
+      await simulateAsyncWork(50);
+
+      addSpanAttribute('db.query.executed', true);
+
+      return {
+        id: userId,
+        name: `User ${userId}`,
+        email: `user${userId}@example.com`,
+      };
+    },
+  });
+
+  // Route 3: Route with external service calls (child spans)
+  server.route({
+    method: 'GET',
+    path: '/dashboard',
+    handler: async (request, h) => {
+      addSpanAttributes({
+        'handler': 'dashboard',
+        'operation': 'load_dashboard',
+      });
+
+      addSpanEvent('Loading dashboard data');
+
+      // Make multiple external service calls
+      // Each will create its own child span
+      const [userData, analytics, notifications] = await Promise.all([
+        callExternalService('user-service'),
+        callExternalService('analytics-service'),
+        callExternalService('notification-service'),
+      ]);
+
+      addSpanAttribute('services.called', 3);
+      addSpanEvent('All services responded successfully');
+
+      return {
+        dashboard: 'loaded',
+        user: userData,
+        analytics: analytics,
+        notifications: notifications,
+      };
+    },
+  });
+
+  // Route 4: Route with error handling
+  server.route({
+    method: 'GET',
+    path: '/error',
+    handler: async (request, h) => {
+      addSpanAttribute('handler', 'error');
+
+      try {
+        addSpanEvent('About to throw error');
+        throw new Error('Intentional error for demonstration');
+      } catch (error) {
+        // Record error on the current span
+        recordSpanError(error);
+        throw error; // Re-throw so Hapi handles it
+      }
+    },
+  });
+
+  // Route 5: Route demonstrating accessing span from nested functions
+  server.route({
+    method: 'POST',
+    path: '/process',
+    handler: async (request, h) => {
+      addSpanAttributes({
+        'handler': 'process',
+        'operation': 'complex_processing',
+      });
+
+      // Call nested functions that also modify the span
+      await processStep1();
+      await processStep2();
+      await processStep3();
+
+      return { status: 'processed' };
+    },
+  });
+
+  // Route 6: Health check (minimal tracing)
+  server.route({
+    method: 'GET',
+    path: '/health',
+    handler: (request, h) => {
+      addSpanAttribute('handler', 'health');
+      return { status: 'healthy', timestamp: Date.now() };
+    },
+  });
+
+  await server.start();
+  console.log(`🎉 Server running on ${server.info.uri}`);
+  console.log('📝 Try these endpoints:');
+  console.log('   GET  /');
+  console.log('   GET  /user/{id}');
+  console.log('   GET  /dashboard');
+  console.log('   GET  /error');
+  console.log('   POST /process');
+  console.log('   GET  /health');
+};
+
+// Nested functions that access the span without passing it as parameter
+async function processStep1() {
+  addSpanEvent('Step 1: Validation');
+  addSpanAttribute('step1.status', 'completed');
+  await simulateAsyncWork(30);
+}
+
+async function processStep2() {
+  addSpanEvent('Step 2: Transformation');
+  addSpanAttribute('step2.status', 'completed');
+  await simulateAsyncWork(40);
+}
+
+async function processStep3() {
+  addSpanEvent('Step 3: Persistence');
+  addSpanAttribute('step3.status', 'completed');
+  await simulateAsyncWork(50);
+}
+
+process.on('unhandledRejection', (err) => {
+  console.error('Unhandled rejection:', err);
+  process.exit(1);
+});
+
+init();

@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  hapijs-otel-app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: hapijs-otel-example
+    ports:
+      - "3000:3000"
+    environment:
+      # Honeycomb Configuration
+      - HONEYCOMB_API_KEY=${HONEYCOMB_API_KEY}
+      - HONEYCOMB_DATASET=${HONEYCOMB_DATASET:-hapijs-demo}
+
+      # OpenTelemetry Configuration
+      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-hapijs-otel-example}
+      - OTEL_SERVICE_VERSION=${OTEL_SERVICE_VERSION:-1.0.0}
+
+      # Server Configuration
+      - NODE_ENV=${NODE_ENV:-production}
+      - PORT=3000
+      - HOST=0.0.0.0
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - hapijs-network
+
+networks:
+  hapijs-network:
+    driver: bridge
