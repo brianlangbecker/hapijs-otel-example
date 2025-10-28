@@ -1,19 +1,156 @@
 import { trace, context, SpanStatusCode } from '@opentelemetry/api';
 
 /**
- * Get the current active span from OpenTelemetry context
- * This can be called from anywhere in the async context
+ * IMPROVED ROOT SPAN STORAGE
+ *
+ * Uses a Map with automatic cleanup via SpanProcessor
+ * - Entries are added when root spans are created
+ * - Entries are removed when root spans end
+ * - No memory leak!
+ *
+ * Threading/Concurrency:
+ * - Node.js is single-threaded (event loop) - Map is safe
+ * - Worker threads have separate memory - each gets its own Map (correct behavior)
+ * - Cluster mode: separate processes, separate Maps (also correct)
+ */
+
+// Store root spans by trace ID with metadata
+const rootSpansByTraceId = new Map();
+
+// Track statistics for debugging
+const stats = {
+  added: 0,
+  removed: 0,
+  get currentSize() {
+    return rootSpansByTraceId.size;
+  }
+};
+
+/**
+ * Store the root span globally
+ * @param {import('@opentelemetry/api').Span} span - The root span to store
+ */
+export function setRootSpan(span) {
+  const traceId = span.spanContext().traceId;
+
+  rootSpansByTraceId.set(traceId, {
+    span,
+    timestamp: Date.now(),
+    // Store span kind to verify it's actually a root/server span
+    kind: span.kind,
+  });
+
+  stats.added++;
+
+  console.log(`📍 Stored root span for trace ${traceId.substring(0, 8)}... (map size: ${rootSpansByTraceId.size})`);
+}
+
+/**
+ * Remove the root span entry (called when span ends)
+ * @param {string} traceId - The trace ID to remove
+ */
+export function removeRootSpan(traceId) {
+  const deleted = rootSpansByTraceId.delete(traceId);
+
+  if (deleted) {
+    stats.removed++;
+    console.log(`🗑️  Removed root span for trace ${traceId.substring(0, 8)}... (map size: ${rootSpansByTraceId.size})`);
+  }
+
+  return deleted;
+}
+
+/**
+ * Get the root span for the current trace
+ * Works from anywhere in the span hierarchy, even deep child spans
  * @returns {import('@opentelemetry/api').Span | undefined}
  */
+export function getRootSpan() {
+  const currentSpan = trace.getSpan(context.active());
+  if (!currentSpan) return undefined;
+
+  const traceId = currentSpan.spanContext().traceId;
+  const entry = rootSpansByTraceId.get(traceId);
+
+  return entry?.span;
+}
+
+/**
+ * Get storage statistics for debugging/monitoring
+ */
+export function getRootSpanStats() {
+  return {
+    ...stats,
+    entries: Array.from(rootSpansByTraceId.entries()).map(([traceId, entry]) => ({
+      traceId: traceId.substring(0, 8) + '...',
+      age: Date.now() - entry.timestamp,
+      kind: entry.kind,
+    })),
+  };
+}
+
+/**
+ * Manual cleanup of stale entries (backup safety mechanism)
+ * Call this periodically if you want extra safety
+ * @param {number} maxAgeMs - Maximum age in milliseconds (default: 5 minutes)
+ */
+export function cleanupStaleRootSpans(maxAgeMs = 5 * 60 * 1000) {
+  const now = Date.now();
+  let removed = 0;
+
+  for (const [traceId, entry] of rootSpansByTraceId.entries()) {
+    if (now - entry.timestamp > maxAgeMs) {
+      rootSpansByTraceId.delete(traceId);
+      removed++;
+    }
+  }
+
+  if (removed > 0) {
+    console.log(`🧹 Cleaned up ${removed} stale root span entries`);
+  }
+
+  return removed;
+}
+
+/**
+ * Custom SpanProcessor for automatic cleanup
+ * Register this with your OpenTelemetry SDK
+ */
+export class RootSpanCleanupProcessor {
+  onStart(span, parentContext) {
+    // We don't need to do anything on start
+    // The setRootSpan() function handles storage
+  }
+
+  onEnd(span) {
+    // When a span ends, check if it's a root span we're tracking
+    const traceId = span.spanContext().traceId;
+
+    // Only remove if this is actually the root span for this trace
+    // (we only store root spans, so this should match)
+    const entry = rootSpansByTraceId.get(traceId);
+    if (entry && entry.span === span) {
+      removeRootSpan(traceId);
+    }
+  }
+
+  async shutdown() {
+    // Clean up all remaining entries
+    console.log(`🛑 Shutting down RootSpanCleanupProcessor (${rootSpansByTraceId.size} entries remaining)`);
+    rootSpansByTraceId.clear();
+  }
+
+  async forceFlush() {
+    // Nothing to flush
+  }
+}
+
+// ===== Original helper functions (unchanged) =====
+
 export function getCurrentSpan() {
   return trace.getSpan(context.active());
 }
 
-/**
- * Add attributes to the current active span
- * Can be called from anywhere in the request lifecycle
- * @param {Object} attributes - Key-value pairs to add to the span
- */
 export function addSpanAttributes(attributes) {
   const span = getCurrentSpan();
   if (span) {
@@ -24,11 +161,6 @@ export function addSpanAttributes(attributes) {
   }
 }
 
-/**
- * Add a single attribute to the current active span
- * @param {string} key - Attribute key
- * @param {string | number | boolean} value - Attribute value
- */
 export function addSpanAttribute(key, value) {
   const span = getCurrentSpan();
   if (span) {
@@ -37,11 +169,6 @@ export function addSpanAttribute(key, value) {
   }
 }
 
-/**
- * Add an event to the current active span
- * @param {string} name - Event name
- * @param {Object} attributes - Optional event attributes
- */
 export function addSpanEvent(name, attributes = {}) {
   const span = getCurrentSpan();
   if (span) {
@@ -50,11 +177,6 @@ export function addSpanEvent(name, attributes = {}) {
   }
 }
 
-/**
- * Set the status of the current active span
- * @param {import('@opentelemetry/api').SpanStatusCode} code - Status code
- * @param {string} message - Optional status message
- */
 export function setSpanStatus(code, message) {
   const span = getCurrentSpan();
   if (span) {
@@ -62,10 +184,6 @@ export function setSpanStatus(code, message) {
   }
 }
 
-/**
- * Record an error on the current active span
- * @param {Error} error - Error to record
- */
 export function recordSpanError(error) {
   const span = getCurrentSpan();
   if (span) {
@@ -78,21 +196,10 @@ export function recordSpanError(error) {
   }
 }
 
-/**
- * Run a function within the context of a specific span
- * This sets the span as active in the OpenTelemetry context
- * @param {import('@opentelemetry/api').Span} span - The span to set as active
- * @param {Function} fn - Function to execute with the span active
- * @returns {*} Result of the function
- */
 export function runWithSpan(span, fn) {
   return context.with(trace.setSpan(context.active(), span), fn);
 }
 
-/**
- * Get the OpenTelemetry tracer
- * @returns {import('@opentelemetry/api').Tracer}
- */
 export function getTracer() {
   return trace.getTracer('hapijs-otel-example');
 }

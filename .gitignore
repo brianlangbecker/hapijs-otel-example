@@ -5,3 +5,9 @@ node_modules/
 
 # Docker
 docker-compose.override.yml
+
+# Backups and test files
+*.backup
+*-improved.js
+test-*.js
+worker-test.js

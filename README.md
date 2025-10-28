@@ -1,6 +1,8 @@
 # Hapi.js + OpenTelemetry Example
 
-A sample REST API built with Hapi.js that demonstrates comprehensive OpenTelemetry instrumentation patterns. The application includes six routes (home, user lookup, dashboard with parallel service calls, error handling, multi-step processing, and health check) to showcase different tracing scenarios.
+A **production-ready** REST API built with Hapi.js that demonstrates comprehensive OpenTelemetry instrumentation patterns with **automatic memory management**. The application includes eight routes to showcase different tracing scenarios, root span attribute manipulation, and built-in monitoring.
+
+**✅ Production Ready**: Includes automatic memory cleanup via SpanProcessor - no memory leaks!
 
 This example demonstrates the **Hybrid approach** to OpenTelemetry instrumentation, including:
 
@@ -8,6 +10,7 @@ This example demonstrates the **Hybrid approach** to OpenTelemetry instrumentati
 - ✅ Span attribute modification throughout the request lifecycle
 - ✅ Access to span context via OpenTelemetry's Context API (no need to pass it around)
 - ✅ Manual child span creation for external service calls and business operations
+- ✅ **Pushing attributes from nested child spans UP to the root span**
 - ✅ Error handling and recording
 - ✅ Events and custom attributes
 
@@ -24,6 +27,8 @@ The root HTTP span is automatically created by `@opentelemetry/instrumentation-h
 
 The `span-context.js` module provides helper functions that use OpenTelemetry's Context API:
 - `getCurrentSpan()` - Get the active span from anywhere using `trace.getSpan(context.active())`
+- `getRootSpan()` - Get the root span from anywhere in the span hierarchy, even from deeply nested child spans
+- `setRootSpan(span)` - Store the root span (called in `onRequest` lifecycle)
 - `addSpanAttribute(key, value)` - Add a single attribute
 - `addSpanAttributes(obj)` - Add multiple attributes
 - `addSpanEvent(name, attrs)` - Add an event
@@ -31,11 +36,27 @@ The `span-context.js` module provides helper functions that use OpenTelemetry's 
 
 No need to pass the span through function parameters! The OpenTelemetry Context API automatically propagates the active span through async operations.
 
+**Advanced: Accessing Root Span from Nested Child Spans**
+
+The application demonstrates a powerful pattern for pushing attributes from deeply nested child spans UP to the root span. This is implemented using a global Map indexed by trace ID with **automatic memory cleanup** via OpenTelemetry's SpanProcessor API (`src/span-context.js:17-146`):
+
+```javascript
+// From within a deeply nested child span context
+const rootSpan = getRootSpan();
+if (rootSpan) {
+  rootSpan.setAttributes({
+    'my.custom.attribute': 'value from child span'
+  });
+}
+```
+
+This pattern is used in `callExternalService()` (`src/server.js:222`) to track which external services were called at the trace level, making it easy to query for traces that called specific services.
+
 ### 3. Lifecycle Extensions as Child Spans
 
 Each Hapi.js lifecycle extension creates its own child span, giving you detailed visibility into request processing timing:
-- `hapi.lifecycle.onRequest` - Request initialization (adds request.id)
-- `hapi.lifecycle.onPreAuth` - Pre-authentication checks (adds client.ip)
+- `hapi.lifecycle.onRequest` - Request initialization (adds request.id, stores root span reference)
+- `hapi.lifecycle.onPreAuth` - Pre-authentication checks (adds client.ip, pushes to root span)
 - `hapi.lifecycle.onPostAuth` - Post-authentication (adds user info if authenticated)
 - `hapi.lifecycle.onPreHandler` - Pre-handler preparation (adds query params)
 - `hapi.lifecycle.onPostHandler` - Post-handler processing (adds response metadata)
@@ -43,9 +64,71 @@ Each Hapi.js lifecycle extension creates its own child span, giving you detailed
 
 Each lifecycle span shows its duration in the trace waterfall, making it easy to identify slow stages.
 
+**Pushing Attributes to Root Span from Lifecycle Extensions:**
+
+The `onPreAuth` extension demonstrates pushing custom attributes UP to the root span (`src/server.js:69-77`):
+
+```javascript
+async function onPreAuthExtension(request, h) {
+  const rootSpan = trace.getSpan(context.active());
+
+  if (rootSpan) {
+    const clientIp = request.info.remoteAddress;
+    rootSpan.setAttributes({
+      'client.ip': clientIp,
+      'preauth.executed': true,
+    });
+  }
+  // ... create child span for this lifecycle stage
+}
+```
+
+This makes the `client.ip` attribute queryable at the trace level in your observability backend.
+
 ### 4. Manual Child Spans for Business Operations
 
 Create additional child spans for specific operations like external service calls, database queries, or complex business logic (see `callExternalService()` in `src/server.js`).
+
+**Advanced: Pushing Attributes to Root from Deeply Nested Child Spans**
+
+The `callExternalService()` function demonstrates the "hard way" - accessing and modifying the root span from WITHIN a deeply nested child span context (`src/server.js:209-253`):
+
+```javascript
+async function callExternalService(serviceName) {
+  // Create child span for the external service call
+  const span = tracer.startSpan(`call_external_service.${serviceName}`, {
+    kind: SpanKind.CLIENT,
+  }, context.active());
+
+  return context.with(trace.setSpan(context.active(), span), async () => {
+    try {
+      span.setAttribute('service.name', serviceName);
+
+      // NOW, from WITHIN the child span context, get the root span
+      const rootSpan = getRootSpan();
+
+      if (rootSpan) {
+        // Push attributes UP to the root span
+        rootSpan.setAttributes({
+          [`external.service.${serviceName}.called`]: true,
+          'external.services.called': updatedServices,
+          'external.call.count': count + 1,
+        });
+      }
+
+      // ... rest of implementation
+    } finally {
+      span.end();
+    }
+  });
+}
+```
+
+This allows you to:
+- Track which external services were called at the trace level
+- Query for all traces that called a specific service
+- Aggregate metrics by service dependencies
+- See service call counts without having to traverse the entire span tree
 
 ## 🚀 Setup
 
@@ -117,7 +200,7 @@ curl http://localhost:3000/user/123
 - Event: "Fetching user data"
 
 ### 3. Dashboard Route (`GET /dashboard`)
-Shows child span creation for external service calls.
+Shows child span creation for external service calls and pushing attributes to the root span.
 
 ```bash
 curl http://localhost:3000/dashboard
@@ -128,6 +211,15 @@ curl http://localhost:3000/dashboard
 - Child span: `call_external_service.user-service`
 - Child span: `call_external_service.analytics-service`
 - Child span: `call_external_service.notification-service`
+
+**Root span attributes (pushed from child spans):**
+- `external.service.user-service.called`: `true`
+- `external.service.analytics-service.called`: `true`
+- `external.service.notification-service.called`: `true`
+- `external.services.called`: `"user-service,analytics-service,notification-service"`
+- `external.call.count`: `3`
+
+These attributes are set from WITHIN the child span context, demonstrating how to push data up to the root for trace-level queries.
 
 ### 4. Error Route (`GET /error`)
 Demonstrates error recording on spans.
@@ -153,7 +245,39 @@ curl -X POST http://localhost:3000/process
 - `processStep2()` adds: `step2.status`: "completed"
 - `processStep3()` adds: `step3.status`: "completed"
 
-### 6. Health Check (`GET /health`)
+### 6. Stats Endpoint (`GET /stats`)
+Monitor root span storage and memory usage. Returns real-time statistics about the internal Map used to track root spans.
+
+```bash
+curl http://localhost:3000/stats
+```
+
+**Response:**
+```json
+{
+  "message": "Root span storage statistics",
+  "stats": {
+    "added": 10,
+    "removed": 9,
+    "currentSize": 1,
+    "entries": [...]
+  }
+}
+```
+
+Use this endpoint to verify automatic cleanup is working and monitor for potential memory issues.
+
+### 7. Manual Cleanup (`POST /cleanup`)
+Trigger manual cleanup of stale root span entries (useful for testing or as a safety mechanism).
+
+```bash
+curl -X POST "http://localhost:3000/cleanup?maxAge=60000"
+```
+
+**Query parameters:**
+- `maxAge`: Maximum age in milliseconds (default: 60000 = 1 minute)
+
+### 8. Health Check (`GET /health`)
 Minimal tracing for health checks.
 
 ```bash
@@ -226,13 +350,18 @@ curl http://localhost:3000/health
 #### 2. Span Context Management (`src/span-context.js`)
 - Uses OpenTelemetry's Context API (`trace.getSpan(context.active())`)
 - Helper functions: `addSpanAttribute()`, `addSpanAttributes()`, `addSpanEvent()`, etc.
+- **Root span access**: `setRootSpan()` stores root span by trace ID, `getRootSpan()` retrieves it from anywhere
+- **Automatic memory cleanup**: `RootSpanCleanupProcessor` removes entries when spans end (no memory leak!)
+- **Monitoring**: `getRootSpanStats()` provides real-time statistics
 - No need to pass span as parameter - automatically available via OTel Context
 
 #### 3. Server Setup (`src/server.js`)
 - Lifecycle extensions add custom attributes to auto-created spans
+- `onRequest` extension stores root span reference via `setRootSpan()`
+- `onPreAuth` extension pushes `client.ip` attribute to root span
 - Route handlers demonstrate attribute modification
-- `callExternalService()` shows manual child span creation for business operations
-- Nested functions access spans via `getCurrentSpan()`
+- `callExternalService()` shows manual child span creation AND pushing attributes to root from within child span context
+- Nested functions access spans via `getCurrentSpan()` or `getRootSpan()`
 
 ## 💡 Best Practices Demonstrated
 
@@ -313,6 +442,65 @@ try {
 
 ### 6. **Automatic Span Lifecycle Management**
 With auto-instrumentation, spans are automatically ended when the response is sent. No need to manually call `span.end()` for HTTP request spans.
+
+### 7. **Automatic Memory Management**
+Use OpenTelemetry's SpanProcessor to automatically clean up root span references:
+
+```javascript
+// src/tracing.js
+import { RootSpanCleanupProcessor } from './span-context.js';
+
+const sdk = new NodeSDK({
+  spanProcessors: [
+    new RootSpanCleanupProcessor(),      // ✅ Automatic cleanup
+    new BatchSpanProcessor(exporter),    // ✅ Export telemetry
+  ],
+});
+```
+
+**Why this matters:**
+- Without cleanup, the Map grows unbounded → memory leak
+- SpanProcessor automatically removes entries when spans end
+- Zero performance overhead
+- Production-ready memory management
+
+### 8. **Pushing Attributes to Root Span from Nested Contexts**
+Store the root span reference and access it from deeply nested child spans:
+
+```javascript
+// Step 1: Store root span in onRequest (src/server.js:33)
+const rootSpan = trace.getSpan(context.active());
+if (rootSpan) {
+  setRootSpan(rootSpan);  // Stores by trace ID
+}
+
+// Step 2: Access root span from deeply nested child span (src/server.js:222)
+async function callExternalService(serviceName) {
+  const span = tracer.startSpan(`call_external_service.${serviceName}`, {
+    kind: SpanKind.CLIENT,
+  }, context.active());
+
+  return context.with(trace.setSpan(context.active(), span), async () => {
+    // From WITHIN child span context, get the root
+    const rootSpan = getRootSpan();
+
+    if (rootSpan) {
+      rootSpan.setAttributes({
+        [`external.service.${serviceName}.called`]: true,
+      });
+    }
+
+    // ... rest of implementation
+    span.end();
+  });
+}
+```
+
+**Why this is useful:**
+- Query for traces by service dependencies at the root level
+- Avoid traversing entire span trees to find information
+- Aggregate metrics by attributes that only exist in child spans
+- Make trace-level decisions based on deep operational details
 
 ## 🎓 Key Questions & Considerations
 

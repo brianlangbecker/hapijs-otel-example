@@ -11,6 +11,10 @@ import {
   recordSpanError,
   getCurrentSpan,
   getTracer,
+  setRootSpan,
+  getRootSpan,
+  getRootSpanStats,
+  cleanupStaleRootSpans,
 } from './span-context.js';
 
 const tracer = getTracer();
@@ -18,8 +22,27 @@ const tracer = getTracer();
 /**
  * Hapi lifecycle extension: onRequest
  * Create a child span for this lifecycle stage
+ * AND add attributes to the root span
+ * Store the root span for access from deep child spans
  */
 async function onRequestExtension(request, h) {
+  // Get the root span created by Hapi auto-instrumentation
+  const rootSpan = trace.getSpan(context.active());
+
+  // Store the root span globally (indexed by trace ID)
+  // This allows any child span to retrieve it later
+  if (rootSpan) {
+    setRootSpan(rootSpan);
+
+    // Add custom attributes to the root span
+    rootSpan.setAttributes({
+      'app.request.id': request.info.id,
+      'app.request.path': request.path,
+      'app.request.method': request.method.toUpperCase(),
+    });
+  }
+
+  // Also create a child span for the onRequest lifecycle stage
   const span = tracer.startSpan('hapi.lifecycle.onRequest', {
     kind: SpanKind.INTERNAL,
   }, context.active());
@@ -37,14 +60,33 @@ async function onRequestExtension(request, h) {
 /**
  * Hapi lifecycle extension: onPreAuth
  * Runs before authentication
+ * Demonstrates pushing custom attributes UP to the root span
  */
 async function onPreAuthExtension(request, h) {
+  // Get the root span first (before creating child span)
+  const rootSpan = trace.getSpan(context.active());
+
+  // Push custom attributes to the root span
+  if (rootSpan) {
+    const clientIp = request.info.remoteAddress;
+    rootSpan.setAttributes({
+      'client.ip': clientIp,
+      'preauth.executed': true,
+    });
+  }
+
+  // Create child span for this lifecycle stage
   const span = tracer.startSpan('hapi.lifecycle.onPreAuth', {
     kind: SpanKind.INTERNAL,
   }, context.active());
 
   try {
-    // Example: Add custom business logic attributes
+    // Add attributes to child span as well for visibility
+    span.setAttributes({
+      'app.request.path': request.path,
+      'app.request.method': request.method.toUpperCase(),
+    });
+
     const clientIp = request.info.remoteAddress;
     span.setAttribute('client.ip', clientIp);
 
@@ -159,29 +201,53 @@ async function simulateAsyncWork(ms) {
 
 /**
  * Helper function to call external service (simulated)
- * Demonstrates creating child spans
+ * Demonstrates creating child spans AND pushing attributes to root span
+ * from WITHIN the child span context - this is the hard way!
  */
 async function callExternalService(serviceName) {
+  // Create child span for the external service call
   const span = tracer.startSpan(`call_external_service.${serviceName}`, {
     kind: SpanKind.CLIENT,
   }, context.active());
 
-  try {
-    span.setAttribute('service.name', serviceName);
-    span.setAttribute('external.call', true);
+  return context.with(trace.setSpan(context.active(), span), async () => {
+    try {
+      span.setAttribute('service.name', serviceName);
+      span.setAttribute('external.call', true);
 
-    // Simulate API call
-    await simulateAsyncWork(50 + Math.random() * 100);
+      // NOW, from WITHIN the child span context, get the root span
+      // This uses the context key we stored in onRequest
+      const rootSpan = getRootSpan();
 
-    span.setStatus({ code: SpanStatusCode.OK });
-    return { success: true, data: `Data from ${serviceName}` };
-  } catch (error) {
-    span.recordException(error);
-    span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
-    throw error;
-  } finally {
-    span.end();
-  }
+      if (rootSpan) {
+        console.log(`📡 Pushing ${serviceName} attributes to root span from child span context`);
+
+        // Track which external services were called on the root span
+        const existingServices = rootSpan.attributes['external.services.called'] || '';
+        const updatedServices = existingServices
+          ? `${existingServices},${serviceName}`
+          : serviceName;
+
+        rootSpan.setAttributes({
+          [`external.service.${serviceName}.called`]: true,
+          'external.services.called': updatedServices,
+          'external.call.count': (rootSpan.attributes['external.call.count'] || 0) + 1,
+        });
+      }
+
+      // Simulate API call
+      await simulateAsyncWork(50 + Math.random() * 100);
+
+      span.setStatus({ code: SpanStatusCode.OK });
+      return { success: true, data: `Data from ${serviceName}` };
+    } catch (error) {
+      span.recordException(error);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
 }
 
 const init = async () => {
@@ -312,7 +378,43 @@ const init = async () => {
     },
   });
 
-  // Route 6: Health check (minimal tracing)
+  // Route 6: Stats endpoint to check root span storage
+  server.route({
+    method: 'GET',
+    path: '/stats',
+    handler: (request, h) => {
+      const stats = getRootSpanStats();
+
+      return {
+        message: 'Root span storage statistics',
+        stats,
+        explanation: {
+          currentSize: 'Number of root spans currently stored in memory',
+          added: 'Total spans added since server started',
+          removed: 'Total spans removed (cleaned up) since server started',
+          entries: 'Details of currently stored spans',
+        }
+      };
+    },
+  });
+
+  // Route 7: Manual cleanup endpoint (for testing)
+  server.route({
+    method: 'POST',
+    path: '/cleanup',
+    handler: (request, h) => {
+      const maxAge = request.query.maxAge || 60000; // Default 1 minute
+      const removed = cleanupStaleRootSpans(maxAge);
+
+      return {
+        message: 'Manual cleanup triggered',
+        removed,
+        maxAge,
+      };
+    },
+  });
+
+  // Route 8: Health check (minimal tracing)
   server.route({
     method: 'GET',
     path: '/health',
@@ -330,7 +432,15 @@ const init = async () => {
   console.log('   GET  /dashboard');
   console.log('   GET  /error');
   console.log('   POST /process');
+  console.log('   GET  /stats      - View root span storage statistics');
+  console.log('   POST /cleanup    - Manually trigger cleanup (query param: maxAge)');
   console.log('   GET  /health');
+  console.log('');
+  console.log('🧪 To test automatic cleanup:');
+  console.log('   1. Make requests: curl http://localhost:3000/dashboard');
+  console.log('   2. Check stats:   curl http://localhost:3000/stats');
+  console.log('   3. Wait for spans to end, check stats again');
+  console.log('   4. See removed count increase as spans are cleaned up automatically!');
 };
 
 // Nested functions that access the span without passing it as parameter
