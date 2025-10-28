@@ -11,6 +11,7 @@ RUN npm ci
 
 # Copy application source
 COPY src ./src
+COPY examples ./examples
 
 # Expose the port the app runs on
 EXPOSE 3000

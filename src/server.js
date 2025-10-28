@@ -2,7 +2,8 @@
 import './tracing.js';
 
 import Hapi from '@hapi/hapi';
-import { trace, context, SpanStatusCode, SpanKind } from '@opentelemetry/api';
+import { Worker } from 'worker_threads';
+import { trace, context, propagation, SpanStatusCode, SpanKind } from '@opentelemetry/api';
 import {
   runWithSpan,
   addSpanAttributes,
@@ -200,6 +201,80 @@ async function simulateAsyncWork(ms) {
 }
 
 /**
+ * Helper function to spawn a worker thread with OpenTelemetry context propagation
+ * Demonstrates how trace context flows from main thread to worker threads
+ * Creates a span in the main thread to capture worker spawn + initialization overhead
+ */
+async function spawnWorker(task, data) {
+  // Create a span in the MAIN thread for the entire worker operation
+  // This will show the full timeline including initialization overhead
+  const span = tracer.startSpan(`spawn_worker.${task}`, {
+    kind: SpanKind.INTERNAL,
+    attributes: {
+      'worker.task': task,
+      'worker.type': 'worker_thread',
+    }
+  }, context.active());
+
+  return context.with(trace.setSpan(context.active(), span), async () => {
+    try {
+      // Extract current context to carrier for propagation
+      const carrier = {};
+      propagation.inject(context.active(), carrier);
+
+      span.addEvent('Worker thread spawning', { task });
+
+      const result = await new Promise((resolve, reject) => {
+        const worker = new Worker('./src/worker.js', {
+          workerData: {
+            carrier,
+            task,
+            data,
+            threadId: `worker-${Date.now()}`
+          }
+        });
+
+        worker.on('message', (msg) => {
+          worker.terminate();
+          if (msg.success) {
+            span.addEvent('Worker completed successfully', { 
+              task, 
+              itemsProcessed: msg.result?.itemsProcessed 
+            });
+            resolve(msg.result);
+          } else {
+            reject(new Error(msg.error));
+          }
+        });
+
+        worker.on('error', (err) => {
+          span.recordException(err);
+          reject(err);
+        });
+
+        worker.on('exit', (code) => {
+          if (code !== 0) {
+            const error = new Error(`Worker stopped with exit code ${code}`);
+            span.recordException(error);
+            reject(error);
+          }
+        });
+      });
+
+      span.setAttribute('worker.success', true);
+      span.setStatus({ code: SpanStatusCode.OK });
+      return result;
+    } catch (error) {
+      span.recordException(error);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: error.message });
+      throw error;
+    } finally {
+      span.end();
+    }
+  });
+}
+
+/**
  * Helper function to call external service (simulated)
  * Demonstrates creating child spans AND pushing attributes to root span
  * from WITHIN the child span context - this is the hard way!
@@ -309,7 +384,7 @@ const init = async () => {
     },
   });
 
-  // Route 3: Route with external service calls (child spans)
+  // Route 3: Comprehensive dashboard with external services AND worker threads
   server.route({
     method: 'GET',
     path: '/dashboard',
@@ -317,26 +392,78 @@ const init = async () => {
       addSpanAttributes({
         'handler': 'dashboard',
         'operation': 'load_dashboard',
+        'demo.feature': 'comprehensive_tracing',
       });
 
       addSpanEvent('Loading dashboard data');
 
-      // Make multiple external service calls
-      // Each will create its own child span
-      const [userData, analytics, notifications] = await Promise.all([
-        callExternalService('user-service'),
-        callExternalService('analytics-service'),
-        callExternalService('notification-service'),
+      // Run BOTH external service calls AND worker threads in parallel
+      addSpanEvent('Starting all operations concurrently');
+
+      const [
+        [userData, analytics, notifications],
+        workerResults
+      ] = await Promise.all([
+        // PART 1: External service calls (creates child spans)
+        Promise.all([
+          callExternalService('user-service'),
+          callExternalService('analytics-service'),
+          callExternalService('notification-service'),
+        ]),
+        // PART 2: Worker thread operations (runs in parallel with external calls)
+        Promise.all([
+          spawnWorker('heavy-computation', { items: 1000 }),
+          spawnWorker('data-processing', { records: 500 }),
+          spawnWorker('report-generation', { pages: 10 }),
+        ])
       ]);
 
-      addSpanAttribute('services.called', 3);
-      addSpanEvent('All services responded successfully');
+      addSpanAttribute('external.services.called', 3);
+      addSpanAttribute('worker.threads.spawned', 3);
+      addSpanEvent('All operations completed');
+
+      // Add summary attributes to root span
+      const rootSpan = getRootSpan();
+      if (rootSpan) {
+        rootSpan.setAttributes({
+          'dashboard.external_calls': 3,
+          'dashboard.worker_tasks': 3,
+          'dashboard.total_operations': 6,
+          'dashboard.comprehensive_demo': true,
+        });
+      }
 
       return {
         dashboard: 'loaded',
-        user: userData,
-        analytics: analytics,
-        notifications: notifications,
+        timestamp: new Date().toISOString(),
+
+        // External service results
+        externalServices: {
+          user: userData,
+          analytics: analytics,
+          notifications: notifications,
+        },
+
+        // Worker thread results
+        backgroundTasks: {
+          computation: workerResults[0],
+          dataProcessing: workerResults[1],
+          reportGeneration: workerResults[2],
+        },
+
+        // Tracing metadata
+        tracing: {
+          rootSpanId: rootSpan?.spanContext().spanId,
+          traceId: rootSpan?.spanContext().traceId,
+          operationsCompleted: 6,
+          features: [
+            'child_spans',
+            'external_service_calls',
+            'worker_thread_propagation',
+            'root_span_attribute_modification',
+            'automatic_cleanup'
+          ]
+        }
       };
     },
   });
@@ -426,21 +553,27 @@ const init = async () => {
 
   await server.start();
   console.log(`🎉 Server running on ${server.info.uri}`);
-  console.log('📝 Try these endpoints:');
-  console.log('   GET  /');
-  console.log('   GET  /user/{id}');
-  console.log('   GET  /dashboard');
-  console.log('   GET  /error');
-  console.log('   POST /process');
-  console.log('   GET  /stats      - View root span storage statistics');
-  console.log('   POST /cleanup    - Manually trigger cleanup (query param: maxAge)');
-  console.log('   GET  /health');
   console.log('');
-  console.log('🧪 To test automatic cleanup:');
-  console.log('   1. Make requests: curl http://localhost:3000/dashboard');
-  console.log('   2. Check stats:   curl http://localhost:3000/stats');
-  console.log('   3. Wait for spans to end, check stats again');
-  console.log('   4. See removed count increase as spans are cleaned up automatically!');
+  console.log('📝 Available endpoints:');
+  console.log('   GET  /              - Simple route with basic tracing');
+  console.log('   GET  /user/{id}     - Route with custom attributes');
+  console.log('   GET  /dashboard     - 🌟 COMPREHENSIVE DEMO (external services + workers)');
+  console.log('   GET  /error         - Error handling demonstration');
+  console.log('   POST /process       - Multi-step processing');
+  console.log('   GET  /stats         - View root span storage statistics');
+  console.log('   POST /cleanup       - Manual cleanup trigger (query: maxAge)');
+  console.log('   GET  /health        - Health check');
+  console.log('');
+  console.log('🌟 COMPREHENSIVE DEMO - /dashboard endpoint shows:');
+  console.log('   ✅ Child spans (external service calls)');
+  console.log('   ✅ Worker thread context propagation');
+  console.log('   ✅ Root span attribute modification');
+  console.log('   ✅ Automatic memory cleanup');
+  console.log('   ✅ Events and custom attributes');
+  console.log('');
+  console.log('🧪 Test it:');
+  console.log('   curl http://localhost:3000/dashboard');
+  console.log('   Check Honeycomb for the complete trace with 10+ spans!');
 };
 
 // Nested functions that access the span without passing it as parameter
