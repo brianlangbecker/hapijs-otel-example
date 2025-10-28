@@ -130,47 +130,37 @@ This allows you to:
 - Aggregate metrics by service dependencies
 - See service call counts without having to traverse the entire span tree
 
-## 🚀 Setup
+## 🚀 Quick Start
 
 ### Prerequisites
 
-- Node.js 18+ (for native ESM support)
-- A Honeycomb account (or modify `src/tracing.js` for other backends)
-
-### Installation
-
-```bash
-cd hapijs-otel-example
-npm install
-```
-
-### Configuration
-
-Create a `.env` file or set environment variables:
-
-```bash
-# Required
-export HONEYCOMB_API_KEY="your-api-key-here"
-
-# Optional
-export HONEYCOMB_DATASET="hapijs-demo"
-export OTEL_SERVICE_NAME="hapijs-otel-example"
-export OTEL_SERVICE_VERSION="1.0.0"
-export PORT=3000
-export HOST="localhost"
-```
+- Docker installed
+- Honeycomb API key (set in your environment as `HONEYCOMB_API_KEY`)
 
 ### Run
 
 ```bash
-npm start
+# Build the image
+docker build -t hapijs-otel-example .
+
+# Run with your Honeycomb API key from environment
+docker run -d \
+  --name hapijs-otel \
+  -p 3000:3000 \
+  -e HONEYCOMB_API_KEY \
+  hapijs-otel-example
+
+# View logs
+docker logs -f hapijs-otel
 ```
 
-Or with development auto-reload:
+**Configuration**:
+- **API Key**: From `$HONEYCOMB_API_KEY` environment variable
+- **Service Name**: `hapijs-otel-example` (automatically used in Honeycomb)
+- **Service Version**: `2.0.0`
+- **Port**: `3000`
 
-```bash
-npm run dev
-```
+Traces automatically appear in Honeycomb under service `hapijs-otel-example`.
 
 ## 📝 Example Routes
 
